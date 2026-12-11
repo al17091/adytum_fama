@@ -46,7 +46,7 @@ spec:
             periodSeconds: 15
           readinessProbe:
             httpGet:
-              path: /guardinfo/api/healthz
+              path: /guardinfo/api/readyz
               port: http
             initialDelaySeconds: 3
             periodSeconds: 10

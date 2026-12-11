@@ -2,9 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/al17091/adytum_fama/pkg/storage"
 )
 
 func TestServer_GetSetDB(t *testing.T) {
@@ -49,5 +54,38 @@ func TestServer_ReconnectLoop_Cancel(t *testing.T) {
 		// Clean exit on ctx cancel
 	case <-time.After(2 * time.Second):
 		t.Fatal("reconnectLoop did not exit after context cancellation")
+	}
+}
+
+func TestHandleReadyz(t *testing.T) {
+	tests := []struct {
+		name string
+		db   *storage.DB
+		ping func(context.Context, *storage.DB) error
+		want int
+	}{
+		{"nil db", nil, nil, http.StatusServiceUnavailable},
+		{"ping fails", &storage.DB{}, func(context.Context, *storage.DB) error { return errors.New("down") }, http.StatusServiceUnavailable},
+		{"healthy", &storage.DB{}, func(context.Context, *storage.DB) error { return nil }, http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := &Server{pingDB: tt.ping}
+			srv.setDB(tt.db)
+			rec := httptest.NewRecorder()
+			srv.handleReadyz(rec, httptest.NewRequest(http.MethodGet, "/guardinfo/api/readyz", nil))
+			if rec.Code != tt.want {
+				t.Fatalf("got %d, want %d", rec.Code, tt.want)
+			}
+		})
+	}
+}
+
+func TestHandleHealthz_IndependentOfDB(t *testing.T) {
+	srv := &Server{}
+	rec := httptest.NewRecorder()
+	srv.handleHealthz(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d, want 200", rec.Code)
 	}
 }

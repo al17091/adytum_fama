@@ -35,6 +35,8 @@ type Server struct {
 	staticFS  fs.FS
 	staticDir string
 	cspEngine *csp.Engine
+	// pingDB overrides the DB ping used by /readyz (nil = db.Ping); for tests.
+	pingDB func(ctx context.Context, db *storage.DB) error
 }
 
 func (s *Server) getDB() *storage.DB {
@@ -146,6 +148,8 @@ func main() {
 	// Health check endpoints
 	mux.HandleFunc("/healthz", srv.handleHealthz)
 	mux.HandleFunc("/guardinfo/api/healthz", srv.handleHealthz)
+	mux.HandleFunc("/readyz", srv.handleReadyz)
+	mux.HandleFunc("/guardinfo/api/readyz", srv.handleReadyz)
 
 	// Pre-aggregated snapshot API (1-3ms response)
 	mux.HandleFunc("/guardinfo/api/snapshot", srv.handleSnapshot)
@@ -197,6 +201,32 @@ func main() {
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"status":"ok"}`))
+}
+
+// handleReadyz reports readiness: 200 only when the DB is connected and pingable.
+// Liveness (/healthz) intentionally stays DB-independent so the pod is not
+// kill-looped while reconnectLoop recovers connectivity.
+func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	db := s.getDB()
+	if db == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"status":"unavailable"}`))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	ping := db.Ping
+	if s.pingDB != nil {
+		ping = func(ctx context.Context) error { return s.pingDB(ctx, db) }
+	}
+	if err := ping(ctx); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"status":"unavailable"}`))
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
 }

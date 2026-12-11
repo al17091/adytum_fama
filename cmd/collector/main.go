@@ -10,6 +10,7 @@ import (
 	"github.com/al17091/adytum_fama/pkg/awsauth"
 	"github.com/al17091/adytum_fama/pkg/dedupe"
 	"github.com/al17091/adytum_fama/pkg/geoip"
+	"github.com/al17091/adytum_fama/pkg/ipfilter"
 	"github.com/al17091/adytum_fama/pkg/models"
 	"github.com/al17091/adytum_fama/pkg/rdns"
 	"github.com/al17091/adytum_fama/pkg/sources"
@@ -64,10 +65,18 @@ func main() {
 	wazuhEndpoint := getEnv("WAZUH_ENDPOINT", "https://wazuh-indexer.wazuh.svc:9200")
 	wazuhUser := getEnv("WAZUH_USERNAME", "adytum_fama_reader")
 	wazuhPass := getEnv("WAZUH_PASSWORD", "")
+	excludeSrc, err := ipfilter.Parse(os.Getenv("EXCLUDE_SRC_IPS"))
+	if err != nil {
+		log.Fatalf("[FATAL] Invalid EXCLUDE_SRC_IPS: %v", err)
+	}
+	if excludeSrc.Len() > 0 {
+		log.Printf("[INFO] Excluding %d source IP/CIDR entries from ingestion.", excludeSrc.Len())
+	}
 	wazuhClient := wazuh.NewClient(wazuh.Config{
-		Endpoint: wazuhEndpoint,
-		Username: wazuhUser,
-		Password: wazuhPass,
+		Endpoint:      wazuhEndpoint,
+		Username:      wazuhUser,
+		Password:      wazuhPass,
+		ExcludeSrcIPs: excludeSrc.Entries(),
 	})
 	eventConnectors = append(eventConnectors, wazuhClient)
 
@@ -113,6 +122,18 @@ func main() {
 		}
 		log.Printf("[INFO] Connector [%s] retrieved %d events.", conn.Name(), len(evts))
 		allEvents = append(allEvents, evts...)
+	}
+
+	// Collector-side exclusion (applies to every connector, not just Wazuh)
+	if excludeSrc.Len() > 0 {
+		kept := allEvents[:0]
+		for _, e := range allEvents {
+			if !excludeSrc.Contains(e.SrcIP) {
+				kept = append(kept, e)
+			}
+		}
+		log.Printf("[INFO] Dropped %d events matching EXCLUDE_SRC_IPS.", len(allEvents)-len(kept))
+		allEvents = kept
 	}
 
 	// 5. Fetch Traffic Metrics (Prometheus + CloudWatch)

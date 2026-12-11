@@ -13,6 +13,9 @@ spec:
   failedJobsHistoryLimit: {{ .Values.collector.failedJobsHistoryLimit }}
   jobTemplate:
     spec:
+      {{- if .Values.collector.ttlSecondsAfterFinished }}
+      ttlSecondsAfterFinished: {{ .Values.collector.ttlSecondsAfterFinished }}
+      {{- end }}
       template:
         metadata:
           labels:
@@ -57,6 +60,10 @@ spec:
                   value: {{ .Values.aws.cloudwatch.webACLName | quote }}
                 - name: WAF_WEBACL_ARN
                   value: {{ .Values.aws.cloudwatch.webACLArn | quote }}
+                {{- if .Values.collector.excludeSrcIPs }}
+                - name: EXCLUDE_SRC_IPS
+                  value: {{ .Values.collector.excludeSrcIPs | quote }}
+                {{- end }}
                 {{- if .Values.aws.rolesAnywhere.enabled }}
                 - name: AWS_ROLES_ANYWHERE_ENABLED
                   value: "true"

@@ -1,6 +1,8 @@
 package wazuh
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -120,3 +122,20 @@ func TestParseWazuhHit_JA3AndJA4(t *testing.T) {
 	}
 }
 
+
+func TestBuildQuery_ExcludeSrcIPs(t *testing.T) {
+	c := NewClient(Config{Endpoint: "https://x", ExcludeSrcIPs: []string{"203.0.113.5", "198.51.100.0/24"}})
+	b, err := json.Marshal(c.buildQuery("2026-01-01T00:00:00Z"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`{"term":{"data.srcip":"203.0.113.5"}}`, `{"term":{"data.srcip":"198.51.100.0/24"}}`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("query missing %s", want)
+		}
+	}
+	b2, _ := json.Marshal(NewClient(Config{Endpoint: "https://x"}).buildQuery("t"))
+	if strings.Contains(string(b2), `{"term":{"data.srcip"`) {
+		t.Error("no exclusions expected by default")
+	}
+}
