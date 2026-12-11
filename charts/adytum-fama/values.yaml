@@ -4,7 +4,7 @@
 image:
   repository: ghcr.io/al17091/adytum_fama
   pullPolicy: IfNotPresent
-  tag: "0.1.2"
+  tag: "0.1.3"
 
 imagePullSecrets: []
 nameOverride: ""
@@ -40,6 +40,9 @@ collector:
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
+  ttlSecondsAfterFinished: 3600
+  # Comma-separated IPs/CIDRs never ingested (set per-environment; keep empty in repo)
+  excludeSrcIPs: ""
   resources:
     limits:
       cpu: 500m
@@ -55,11 +58,12 @@ collector:
 
 # Daily S3 Parquet Exporter CronJob (15 0 * * *)
 exporter:
-  enabled: true
+  enabled: false
   schedule: "15 0 * * *"
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
+  ttlSecondsAfterFinished: 3600
   resources:
     limits:
       cpu: 500m

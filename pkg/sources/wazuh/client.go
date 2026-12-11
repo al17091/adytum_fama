@@ -71,6 +71,9 @@ type Config struct {
 	Endpoint string // e.g. "https://wazuh-indexer.wazuh.svc:9200"
 	Username string
 	Password string
+	// ExcludeSrcIPs are IPs/CIDRs (normalized, see ipfilter) pushed down into
+	// the query as must_not clauses on data.srcip. Optional.
+	ExcludeSrcIPs []string
 }
 
 // Client manages queries to Wazuh Indexer
@@ -78,6 +81,7 @@ type Client struct {
 	endpoint string
 	username string
 	password string
+	excludes []string
 	client   *http.Client
 }
 
@@ -93,6 +97,7 @@ func NewClient(cfg Config) *Client {
 		endpoint: strings.TrimRight(cfg.Endpoint, "/"),
 		username: cfg.Username,
 		password: cfg.Password,
+		excludes: cfg.ExcludeSrcIPs,
 		client:   &http.Client{Transport: tr, Timeout: 30 * time.Second},
 	}
 }
@@ -116,6 +121,11 @@ func (c *Client) FetchEvents(ctx context.Context, window time.Duration) ([]model
 func (c *Client) FetchRecentEvents(ctx context.Context, windowMinutes int) ([]models.BlockEvent, error) {
 	timeLimit := time.Now().UTC().Add(-time.Duration(windowMinutes) * time.Minute).Format(time.RFC3339)
 
+	return c.runQuery(ctx, c.buildQuery(timeLimit))
+}
+
+// buildQuery constructs the OpenSearch Query DSL.
+func (c *Client) buildQuery(timeLimit string) map[string]interface{} {
 	// OpenSearch Query DSL matching:
 	// - 100100 (Nginx 444 Drop)
 	// - 100401 (ModSecurity Detect)
@@ -194,6 +204,22 @@ func (c *Client) FetchRecentEvents(ctx context.Context, windowMinutes int) ([]mo
 		},
 	}
 
+	if len(c.excludes) > 0 {
+		boolQ := queryDSL["query"].(map[string]interface{})["bool"].(map[string]interface{})
+		mustNot := boolQ["must_not"].([]map[string]interface{})
+		for _, e := range c.excludes {
+			// term on an ip-mapped field accepts both single IPs and CIDRs.
+			mustNot = append(mustNot, map[string]interface{}{
+				"term": map[string]interface{}{"data.srcip": e},
+			})
+		}
+		boolQ["must_not"] = mustNot
+	}
+	return queryDSL
+}
+
+// runQuery executes the search and parses hits into block events.
+func (c *Client) runQuery(ctx context.Context, queryDSL map[string]interface{}) ([]models.BlockEvent, error) {
 	bodyBytes, err := json.Marshal(queryDSL)
 	if err != nil {
 		return nil, fmt.Errorf("failed marshaling search query: %w", err)

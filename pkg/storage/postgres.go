@@ -41,6 +41,14 @@ func NewDB(ctx context.Context, dsn string) (*DB, error) {
 	return &DB{pool: pool}, nil
 }
 
+// Ping verifies the pool can reach PostgreSQL
+func (db *DB) Ping(ctx context.Context) error {
+	if db == nil || db.pool == nil {
+		return fmt.Errorf("database pool not initialized")
+	}
+	return db.pool.Ping(ctx)
+}
+
 // Close terminates connection pool
 func (db *DB) Close() {
 	if db.pool != nil {

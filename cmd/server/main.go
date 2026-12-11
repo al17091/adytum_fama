@@ -13,6 +13,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -29,10 +30,60 @@ func getEnv(key, defaultVal string) string {
 }
 
 type Server struct {
+	dbMu      sync.RWMutex
 	db        *storage.DB
 	staticFS  fs.FS
 	staticDir string
 	cspEngine *csp.Engine
+	// pingDB overrides the DB ping used by /readyz (nil = db.Ping); for tests.
+	pingDB func(ctx context.Context, db *storage.DB) error
+}
+
+func (s *Server) getDB() *storage.DB {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	return s.db
+}
+
+func (s *Server) setDB(db *storage.DB) {
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
+	s.db = db
+}
+
+func (s *Server) closeDB() {
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
+	if s.db != nil {
+		s.db.Close()
+		s.db = nil
+	}
+}
+
+func (s *Server) reconnectLoop(ctx context.Context, pgDSN string) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if s.getDB() != nil {
+				return
+			}
+			connectCtx, connectCancel := context.WithTimeout(ctx, 5*time.Second)
+			db, err := storage.NewDB(connectCtx, pgDSN)
+			connectCancel()
+			if err != nil {
+				log.Printf("[WARN] Background reconnect to PostgreSQL failed: %v", err)
+				continue
+			}
+			log.Println("[INFO] Successfully established PostgreSQL connection in background loop.")
+			s.setDB(db)
+			return
+		}
+	}
 }
 
 func main() {
@@ -42,18 +93,27 @@ func main() {
 
 	log.Printf("[INFO] Initializing AdytumFama Web & API Server on port %s...", port)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	// Connect to database
+	// Connect to database with initial retries (e.g. during pod co-scheduling)
 	var db *storage.DB
 	var err error
 	if pgDSN != "" {
-		db, err = storage.NewDB(ctx, pgDSN)
+		maxRetries := 10
+		retryInterval := 2 * time.Second
+		for i := 1; i <= maxRetries; i++ {
+			connectCtx, connectCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			db, err = storage.NewDB(connectCtx, pgDSN)
+			connectCancel()
+			if err == nil {
+				log.Println("[INFO] Successfully connected to PostgreSQL.")
+				break
+			}
+			log.Printf("[WARN] PostgreSQL connection attempt %d/%d failed: %v", i, maxRetries, err)
+			if i < maxRetries {
+				time.Sleep(retryInterval)
+			}
+		}
 		if err != nil {
-			log.Printf("[WARN] PostgreSQL connection failed (%v). Running in read-only degraded mode.", err)
-		} else {
-			defer db.Close()
+			log.Printf("[WARN] Initial PostgreSQL connection failed after %d attempts (%v). Running in degraded mode with background reconnect.", maxRetries, err)
 		}
 	}
 
@@ -75,11 +135,21 @@ func main() {
 		cspEngine: cspEngine,
 	}
 
+	// Background context for server lifecycle (reconnect loop, etc.)
+	serverCtx, serverCancel := context.WithCancel(context.Background())
+	defer serverCancel()
+
+	if pgDSN != "" && db == nil {
+		go srv.reconnectLoop(serverCtx, pgDSN)
+	}
+
 	mux := http.NewServeMux()
 
 	// Health check endpoints
 	mux.HandleFunc("/healthz", srv.handleHealthz)
 	mux.HandleFunc("/guardinfo/api/healthz", srv.handleHealthz)
+	mux.HandleFunc("/readyz", srv.handleReadyz)
+	mux.HandleFunc("/guardinfo/api/readyz", srv.handleReadyz)
 
 	// Pre-aggregated snapshot API (1-3ms response)
 	mux.HandleFunc("/guardinfo/api/snapshot", srv.handleSnapshot)
@@ -117,6 +187,7 @@ func main() {
 
 	<-stop
 	log.Println("[INFO] Shutting down server gracefully...")
+	serverCancel()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
@@ -124,11 +195,38 @@ func main() {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		log.Printf("[ERROR] Server shutdown failed: %v", err)
 	}
+	srv.closeDB()
 	log.Println("[INFO] Server stopped.")
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"status":"ok"}`))
+}
+
+// handleReadyz reports readiness: 200 only when the DB is connected and pingable.
+// Liveness (/healthz) intentionally stays DB-independent so the pod is not
+// kill-looped while reconnectLoop recovers connectivity.
+func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	db := s.getDB()
+	if db == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"status":"unavailable"}`))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	ping := db.Ping
+	if s.pingDB != nil {
+		ping = func(ctx context.Context) error { return s.pingDB(ctx, db) }
+	}
+	if err := ping(ctx); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"status":"unavailable"}`))
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
 }
@@ -139,15 +237,16 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		window = "24h"
 	}
 
-	if s.db == nil {
+	db := s.getDB()
+	if db == nil {
 		http.Error(w, `{"error":"database unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
-	payload, err := s.db.GetSnapshot(r.Context(), window)
+	payload, err := db.GetSnapshot(r.Context(), window)
 	if err != nil {
 		log.Printf("[INFO] Snapshot cache miss for window %s, generating on-the-fly: %v", window, err)
-		payload, err = s.db.BuildSnapshot(r.Context(), window)
+		payload, err = db.BuildSnapshot(r.Context(), window)
 		if err != nil {
 			log.Printf("[WARN] Snapshot query failed for window %s: %v", window, err)
 			http.Error(w, `{"error":"snapshot not ready"}`, http.StatusNotFound)
@@ -155,7 +254,7 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		}
 		// Async save to cache
 		go func() {
-			_ = s.db.SaveSnapshot(context.Background(), window, *payload)
+			_ = db.SaveSnapshot(context.Background(), window, *payload)
 		}()
 	}
 
@@ -169,7 +268,8 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleQueryEvents(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
+	db := s.getDB()
+	if db == nil {
 		http.Error(w, `{"error":"database unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
@@ -205,7 +305,7 @@ func (s *Server) handleQueryEvents(w http.ResponseWriter, r *http.Request) {
 		Offset:         offset,
 	}
 
-	result, err := s.db.QueryBlockEvents(r.Context(), filter)
+	result, err := db.QueryBlockEvents(r.Context(), filter)
 	if err != nil {
 		log.Printf("[ERROR] QueryBlockEvents failed: %v", err)
 		http.Error(w, `{"error":"failed querying events"}`, http.StatusInternalServerError)

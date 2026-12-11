@@ -13,6 +13,9 @@ spec:
   failedJobsHistoryLimit: {{ .Values.exporter.failedJobsHistoryLimit }}
   jobTemplate:
     spec:
+      {{- if .Values.exporter.ttlSecondsAfterFinished }}
+      ttlSecondsAfterFinished: {{ .Values.exporter.ttlSecondsAfterFinished }}
+      {{- end }}
       template:
         metadata:
           labels:
